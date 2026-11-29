@@ -8,7 +8,6 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat};
 use nix::errno::Errno;
 use nix::sys::socket::sockopt::RcvBuf;
 use nix::sys::socket::{
@@ -304,13 +303,46 @@ fn parse_nflog_packet(
             .unwrap_or_default();
         (now.as_secs() as i64, now.subsec_micros())
     });
-    let ts = DateTime::from_timestamp(secs, micros * 1_000)
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Micros, true))
-        .unwrap_or_default();
+    let ts = format_rfc3339_micros(secs, micros).unwrap_or_default();
 
     Some(FlowEvent::new(
         ts, verdict, dir, proto, src, dst, sport, dport, container, peer,
     ))
+}
+
+/// Formats a UTC Unix timestamp as `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+/// Returns `None` for invalid microseconds or years outside 0..=9999.
+fn format_rfc3339_micros(secs: i64, micros: u32) -> Option<String> {
+    if micros >= 1_000_000 {
+        return None;
+    }
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{micros:06}Z",
+        secs_of_day / 3600,
+        secs_of_day % 3600 / 60,
+        secs_of_day % 60,
+    ))
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+/// Algorithm from Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn read_error_errno(buf: &[u8], off: usize, len: usize) -> Option<i32> {
@@ -445,6 +477,28 @@ impl Deduper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_rfc3339_micros_matches_known_timestamps() {
+        let cases = [
+            (0, 0, "1970-01-01T00:00:00.000000Z"),
+            (951_782_400, 7, "2000-02-29T00:00:00.000007Z"),
+            (1_709_251_199, 999_999, "2024-02-29T23:59:59.999999Z"),
+            (1_798_675_200, 123_456, "2026-12-31T00:00:00.123456Z"),
+            (-1, 500_000, "1969-12-31T23:59:59.500000Z"),
+            (253_402_300_799, 0, "9999-12-31T23:59:59.000000Z"),
+        ];
+        for (secs, micros, want) in cases {
+            assert_eq!(format_rfc3339_micros(secs, micros).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn format_rfc3339_micros_rejects_invalid_input() {
+        assert_eq!(format_rfc3339_micros(0, 1_000_000), None);
+        assert_eq!(format_rfc3339_micros(253_402_300_800, 0), None);
+        assert_eq!(format_rfc3339_micros(i64::MAX, 0), None);
+    }
 
     #[test]
     fn rate_limiter_allows_zero_as_unlimited() {
