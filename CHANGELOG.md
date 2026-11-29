@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2](https://github.com/davidborzek/suho/compare/v0.3.1...v0.3.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **deps:** drop unmaintained chrono and patch advisories ([#45](https://github.com/davidborzek/suho/issues/45)) ([0a2ad33](https://github.com/davidborzek/suho/commit/0a2ad3359626ebf9ecc408e7ccc0248642df6ac7))
+* **deps:** update rust crate nix to 0.32 ([#40](https://github.com/davidborzek/suho/issues/40)) ([96d3008](https://github.com/davidborzek/suho/commit/96d3008f899523e6a065817e77c94473efe594a3))
+* **deps:** update rust crate prometheus-client to 0.26 ([#37](https://github.com/davidborzek/suho/issues/37)) ([bf4b15b](https://github.com/davidborzek/suho/commit/bf4b15b9d972fae56142558a26d94de2b4f37cc7))
+
 ## [0.3.1](https://github.com/davidborzek/suho/compare/v0.3.0...v0.3.1) (2026-10-18)
 
 
