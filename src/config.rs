@@ -61,7 +61,8 @@ pub struct Config {
     pub policies_path: PathBuf,
     /// Periodic full reconcile interval (safety net against drift / missed events).
     pub resync_interval: Duration,
-    /// Quiet period after a Docker event before reconciling (coalesces bursts).
+    /// Minimum gap between event-triggered reconciles (coalesces bursts; the
+    /// first event of a burst is reconciled immediately).
     pub debounce: Duration,
     /// Optional `host:port` for the Prometheus metrics + health server; unset
     /// disables it.

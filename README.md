@@ -135,7 +135,7 @@ it with `cargo test -- --ignored`.
 
 Runtime config is via environment variables — `SUHO_LABEL_PREFIX`,
 `SUHO_POLICIES_PATH`, `SUHO_RESYNC_INTERVAL` (periodic full-reconcile safety net),
-`SUHO_DEBOUNCE_MS` (quiet window after a Docker event), `SUHO_METRICS_ADDR`
+`SUHO_DEBOUNCE_MS` (minimum gap between event-triggered reconciles), `SUHO_METRICS_ADDR`
 (`host:port` exposing Prometheus `/metrics`, `/healthz` and `/readyz`), and the
 optional flow-log settings `SUHO_FLOWLOG`, `SUHO_FLOWLOG_GROUP`,
 `SUHO_FLOWLOG_SINK`, `SUHO_FLOWLOG_RATE` — plus the `--dry-run` flag, which logs

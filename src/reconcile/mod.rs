@@ -122,7 +122,10 @@ impl<E: Enforcer> Reconciler<E> {
 
     /// Subscribe to Docker lifecycle events (see [`Source::watch`]).
     #[must_use]
-    pub fn watch(&self, on_restart: impl Fn() + Send + 'static) -> tokio::sync::mpsc::Receiver<()> {
+    pub fn watch(
+        &self,
+        on_restart: impl Fn() + Send + 'static,
+    ) -> tokio::sync::mpsc::Receiver<tokio::time::Instant> {
         self.source.watch(on_restart)
     }
 }
