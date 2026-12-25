@@ -3,13 +3,15 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bollard::Docker;
 use bollard::models::{EventMessage, EventMessageTypeEnum};
+use bollard::query_parameters::EventsOptionsBuilder;
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::warn;
 
 /// A running container relevant to suho.
@@ -90,13 +92,18 @@ impl Source {
         Ok(targets)
     }
 
-    /// Watch Docker for container lifecycle changes, returning a channel that
-    /// signals (coalesced) whenever a reconcile may be needed. Resubscribes on
-    /// error; the task ends once the receiver is dropped.
+    /// Watch Docker for changes that may need a reconcile, returning a channel
+    /// that carries the time each relevant event was received. Resubscribes on
+    /// error, replaying from just before the last event seen so none in the gap
+    /// are missed; the task ends once the receiver is dropped.
     #[must_use]
-    pub fn watch(&self, on_restart: impl Fn() + Send + 'static) -> mpsc::Receiver<()> {
+    pub fn watch(&self, on_restart: impl Fn() + Send + 'static) -> mpsc::Receiver<Instant> {
         let docker = self.docker.clone();
         let (tx, rx) = mpsc::channel(1);
+        // Docker time (ns since epoch) up to which events were seen. Taken before
+        // the task runs, so it precedes the snapshot of any reconcile that
+        // follows this call and even the first subscription replays from there.
+        let mut seen_until = unix_nanos(SystemTime::now());
         tokio::spawn(async move {
             let mut resubscribing = false;
             loop {
@@ -106,17 +113,20 @@ impl Source {
                     on_restart();
                 }
                 resubscribing = true;
-                let mut events = std::pin::pin!(docker.events(None));
+                let options = EventsOptionsBuilder::new()
+                    .since(&replay_since(seen_until))
+                    .build();
+                let mut events = std::pin::pin!(docker.events(Some(options)));
                 while let Some(event) = events.next().await {
                     match event {
-                        Ok(msg) if is_relevant(&msg) => {
-                            // Capacity 1: a full buffer already means a reconcile
-                            // is pending, so dropping the extra signal is fine.
-                            if tx.try_send(()).is_err() && tx.is_closed() {
+                        Ok(msg) => {
+                            if let Some(at) = msg.time_nano {
+                                seen_until = seen_until.max(at);
+                            }
+                            if is_relevant(&msg) && signal(&tx, Instant::now()).is_err() {
                                 return;
                             }
                         }
-                        Ok(_) => {}
                         Err(err) => {
                             warn!(%err, "docker event stream error, resubscribing");
                             break;
@@ -133,8 +143,94 @@ impl Source {
     }
 }
 
-/// Container start/stop/removal events — the ones that change the target set.
+/// How far before the last seen event a re-subscription starts replaying,
+/// absorbing clock skew between suho and the Docker daemon. A replayed event
+/// only costs an extra reconcile; a missed one leaves stale rules until the
+/// next resync.
+const REPLAY_OVERLAP_NANOS: i64 = 1_000_000_000;
+
+fn unix_nanos(at: SystemTime) -> i64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+/// The Docker events `since` filter value (`<secs>.<nanos>`) for replaying
+/// from shortly before `seen_until`.
+fn replay_since(seen_until: i64) -> String {
+    let since = seen_until.saturating_sub(REPLAY_OVERLAP_NANOS).max(0);
+    format!("{}.{:09}", since / 1_000_000_000, since % 1_000_000_000)
+}
+
+/// Signal a pending reconcile; `Err` once the receiver is gone.
+fn signal(tx: &mpsc::Sender<Instant>, at: Instant) -> Result<(), ()> {
+    // Capacity 1: a full buffer already holds an earlier, still unhandled
+    // event, which the reconcile will cover too, so dropping this one is fine.
+    if tx.try_send(at).is_err() && tx.is_closed() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Events that change the target set or a container's addresses: container
+/// start/stop/removal and network (dis)connects.
 fn is_relevant(msg: &EventMessage) -> bool {
-    matches!(msg.typ, Some(EventMessageTypeEnum::CONTAINER))
-        && matches!(msg.action.as_deref(), Some("start" | "die" | "destroy"))
+    match msg.typ {
+        Some(EventMessageTypeEnum::CONTAINER) => {
+            matches!(msg.action.as_deref(), Some("start" | "die" | "destroy"))
+        }
+        Some(EventMessageTypeEnum::NETWORK) => {
+            matches!(msg.action.as_deref(), Some("connect" | "disconnect"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(typ: EventMessageTypeEnum, action: &str) -> EventMessage {
+        EventMessage {
+            typ: Some(typ),
+            action: Some(action.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replay_since_starts_one_second_before_last_seen_event() {
+        assert_eq!(
+            replay_since(1_700_000_000_000_000_005),
+            "1699999999.000000005"
+        );
+        assert_eq!(replay_since(500), "0.000000000");
+    }
+
+    #[test]
+    fn unix_nanos_of_system_time() {
+        let at = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
+        assert_eq!(unix_nanos(at), 1_700_000_000_000_000_005);
+    }
+
+    #[test]
+    fn relevant_events() {
+        use EventMessageTypeEnum::{CONTAINER, IMAGE, NETWORK};
+        for (typ, action) in [
+            (CONTAINER, "start"),
+            (CONTAINER, "die"),
+            (CONTAINER, "destroy"),
+            (NETWORK, "connect"),
+            (NETWORK, "disconnect"),
+        ] {
+            assert!(is_relevant(&event(typ, action)), "{typ:?} {action}");
+        }
+        for (typ, action) in [
+            (CONTAINER, "create"),
+            (CONTAINER, "exec_start"),
+            (NETWORK, "create"),
+            (IMAGE, "pull"),
+        ] {
+            assert!(!is_relevant(&event(typ, action)), "{typ:?} {action}");
+        }
+    }
 }

@@ -39,7 +39,7 @@ flowchart TB
         direction TB
         prox["Docker API (read-only)"]
         ev["events + inspect"]
-        wd["watch + debounce"]
+        wd["watch + throttle"]
         rc["reconcile (stateless)"]
         pol["parse suho.networkpolicy.* labels + policies/suho.yaml"]
         des["build desired ruleset"]
@@ -106,9 +106,15 @@ members) from the current Docker snapshot plus `policies/suho.yaml`, then
 
 This makes orphan cleanup automatic: a stopped or removed container is simply
 absent from the next snapshot, so its addresses and rules cannot survive into the
-new ruleset — no diffing, no persistent store. Reconciles are event-driven
-(Docker events, debounced) with a periodic resync as a safety net for missed
-events and restarts.
+new ruleset — no diffing, no persistent store. Reconciles are event-driven:
+a container start/stop or network (dis)connect triggers a reconcile right away.
+Within `SUHO_DEBOUNCE_MS` of the previous event-triggered reconcile, further
+events wait for the end of that window and are folded into one reconcile, so a
+new container runs without its rules for at most about `SUHO_DEBOUNCE_MS` plus
+the reconcile itself (`suho_event_to_apply_seconds` measures it).
+A periodic resync is the safety net for missed events, a re-subscribed event
+stream replays events from just before it was lost, and a failed reconcile is
+retried with exponential backoff.
 
 Runtime configuration is via environment variables: `SUHO_LABEL_PREFIX`,
 `SUHO_POLICIES_PATH`, `SUHO_RESYNC_INTERVAL`, `SUHO_DEBOUNCE_MS`, and

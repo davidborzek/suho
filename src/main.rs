@@ -16,12 +16,12 @@ mod reconcile;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::signal;
-use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -136,35 +136,68 @@ async fn run(dry_run: bool) -> Result<()> {
     let mut ticker = tokio::time::interval(config.resync_interval);
     ticker.tick().await; // the first tick fires immediately; skip it
 
+    let mut backoff = Backoff::new(config.resync_interval);
+    let mut retry_at: Option<Instant> = None;
+    // Oldest Docker event no reconcile has covered yet.
+    let mut pending_since: Option<Instant> = None;
+    // Event reconciles run right away, but at most one per `config.debounce`.
+    let mut next_event_slot = Instant::now();
+
     let shutdown = shutdown();
     tokio::pin!(shutdown);
 
     loop {
-        tokio::select! {
+        let trigger = tokio::select! {
             () = &mut shutdown => {
                 info!("shutting down");
                 return Ok(());
             }
-            _ = ticker.tick() => {
-                if let Err(err) = reconcile(&mut reconciler, &metrics, Trigger::Resync).await {
-                    error!("reconcile failed: {err:?}");
-                }
-            }
             signal = events.recv() => {
-                if signal.is_none() {
-                    warn!("docker event watcher stopped; re-establishing");
-                    metrics.watch_restarted();
-                events = reconciler.watch({
-                    let metrics = Arc::clone(&metrics);
-                    move || metrics.watch_restarted()
-                });
-                    continue;
+                match signal {
+                    Some(received) => note_event(&mut pending_since, received),
+                    None => {
+                        warn!("docker event watcher stopped; re-establishing");
+                        metrics.watch_restarted();
+                        events = reconciler.watch({
+                            let metrics = Arc::clone(&metrics);
+                            move || metrics.watch_restarted()
+                        });
+                        // Events may have been missed while no watcher ran.
+                        pending_since.get_or_insert_with(Instant::now);
+                    }
                 }
-                // Coalesce a burst of container events into a single reconcile.
-                debounce(&mut events, config.debounce).await;
-                if let Err(err) = reconcile(&mut reconciler, &metrics, Trigger::Event).await {
-                    error!("reconcile failed: {err:?}");
+                continue;
+            }
+            // While a retry is scheduled it covers pending events as well.
+            () = tokio::time::sleep_until(next_event_slot),
+                if pending_since.is_some() && retry_at.is_none() =>
+            {
+                next_event_slot = Instant::now() + config.debounce;
+                Trigger::Event
+            }
+            () = sleep_until_some(retry_at) => Trigger::Retry,
+            _ = ticker.tick() => Trigger::Resync,
+        };
+
+        // Events already received are covered by the snapshot this reconcile
+        // takes, whatever triggered it.
+        while let Ok(received) = events.try_recv() {
+            note_event(&mut pending_since, received);
+        }
+        match reconcile(&mut reconciler, &metrics, trigger).await {
+            Ok(()) => {
+                // Every reconcile snapshots Docker after the pending events were
+                // received, so any successful one covers them.
+                if let Some(since) = pending_since.take() {
+                    metrics.record_event_latency(since.elapsed());
                 }
+                backoff.reset();
+                retry_at = None;
+            }
+            Err(err) => {
+                let delay = backoff.next_delay();
+                error!(retry_in = ?delay, "reconcile failed: {err:?}");
+                retry_at = Some(Instant::now() + delay);
             }
         }
     }
@@ -275,12 +308,45 @@ async fn reconcile<E: Enforcer>(
     result.map(|_| ())
 }
 
-/// Wait until Docker events have been quiet for `delay`, draining any that
-/// arrive within the window.
-async fn debounce(events: &mut mpsc::Receiver<()>, delay: Duration) {
-    // Loops while events keep arriving within the window; ends on the first
-    // quiet period (timeout `Err`) or when the channel closes (`Ok(None)`).
-    while let Ok(Some(())) = tokio::time::timeout(delay, events.recv()).await {}
+/// Remember the oldest Docker event no reconcile has covered yet.
+fn note_event(pending_since: &mut Option<Instant>, received: Instant) {
+    *pending_since = Some(pending_since.map_or(received, |p| p.min(received)));
+}
+
+/// Sleep until `deadline`, or forever when there is none.
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Exponential retry delay after failed reconciles: 1s, 2s, 4s, … capped at
+/// `max` (the resync interval, which would retry anyway).
+struct Backoff {
+    next: Duration,
+    max: Duration,
+}
+
+impl Backoff {
+    const INITIAL: Duration = Duration::from_secs(1);
+
+    fn new(max: Duration) -> Self {
+        Self {
+            next: Self::INITIAL.min(max),
+            max,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (self.next * 2).min(self.max);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.next = Self::INITIAL.min(self.max);
+    }
 }
 
 /// Resolve when the process is asked to terminate (SIGINT or SIGTERM).
@@ -332,6 +398,26 @@ fn schema_json() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use super::Backoff;
+
+    #[test]
+    fn backoff_doubles_up_to_max_and_resets() {
+        let mut backoff = Backoff::new(Duration::from_secs(5));
+        let delays: Vec<u64> = (0..5).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 5, 5]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn backoff_never_exceeds_a_short_max() {
+        let mut backoff = Backoff::new(Duration::from_millis(500));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+    }
+
     #[test]
     fn committed_schema_is_up_to_date() {
         let committed = include_str!("../schemas/network-policies.v1alpha1.json");

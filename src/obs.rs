@@ -25,6 +25,7 @@ pub enum Trigger {
     Startup,
     Event,
     Resync,
+    Retry,
 }
 
 impl Trigger {
@@ -33,6 +34,7 @@ impl Trigger {
             Self::Startup => "startup",
             Self::Event => "event",
             Self::Resync => "resync",
+            Self::Retry => "retry",
         }
     }
 }
@@ -65,6 +67,7 @@ pub struct Metrics {
     registry: Registry,
     reconciles: Family<ReconcileLabels, Counter>,
     duration: Histogram,
+    event_latency: Histogram,
     last_success: Gauge,
     rules: Family<ChainLabels, Gauge>,
     sets: Gauge,
@@ -79,6 +82,9 @@ impl Default for Metrics {
         let reconciles = Family::<ReconcileLabels, Counter>::default();
         let duration = Histogram::new([
             0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+        ]);
+        let event_latency = Histogram::new([
+            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
         ]);
         let last_success = Gauge::default();
         let rules = Family::<ChainLabels, Gauge>::default();
@@ -107,6 +113,11 @@ impl Default for Metrics {
             "suho_reconcile_duration_seconds",
             "Reconcile duration",
             duration.clone(),
+        );
+        registry.register(
+            "suho_event_to_apply_seconds",
+            "Time from receiving a Docker event to the ruleset covering it being applied",
+            event_latency.clone(),
         );
         registry.register(
             "suho_last_reconcile_success_timestamp_seconds",
@@ -148,6 +159,7 @@ impl Default for Metrics {
             registry,
             reconciles,
             duration,
+            event_latency,
             last_success,
             rules,
             sets,
@@ -191,6 +203,12 @@ impl Metrics {
             self.last_success.set(clamp_u64(unix_now()));
             self.ready.set(1);
         }
+    }
+
+    /// Record how long a Docker event waited until a successful reconcile
+    /// covering it was applied.
+    pub fn record_event_latency(&self, elapsed: Duration) {
+        self.event_latency.observe(elapsed.as_secs_f64());
     }
 
     /// Count a re-established Docker event watcher (self-heal).
@@ -299,8 +317,10 @@ mod tests {
         m.record(Trigger::Event, Duration::from_millis(7), Some((3, 2, 1)));
         assert!(m.ready());
         m.watch_restarted();
+        m.record_event_latency(Duration::from_millis(20));
 
         let out = m.render();
+        assert!(out.contains("suho_event_to_apply_seconds_count 1"), "{out}");
         assert!(
             out.contains(r#"suho_reconciles_total{trigger="startup",result="error"} 1"#),
             "{out}"

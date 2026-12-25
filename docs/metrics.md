@@ -20,8 +20,9 @@ namespace, so `0.0.0.0` exposes it on every host IP.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `suho_build_info` | gauge | `version` | Constant `1`; exposes the build version. |
-| `suho_reconciles_total` | counter | `trigger`, `result` | Reconciles attempted. `trigger` = `startup`\|`event`\|`resync`; `result` = `success`\|`error`. |
+| `suho_reconciles_total` | counter | `trigger`, `result` | Reconciles attempted. `trigger` = `startup`\|`event`\|`resync`\|`retry`; `result` = `success`\|`error`. |
 | `suho_reconcile_duration_seconds` | histogram | — | Reconcile wall-clock time (`_bucket`/`_sum`/`_count`). |
+| `suho_event_to_apply_seconds` | histogram | — | Time from receiving a Docker event to the successful reconcile that covers it — how long a (re)started container may run without its rules. |
 | `suho_last_reconcile_success_timestamp_seconds` | gauge | — | Unix time of the last successful reconcile. |
 | `suho_rules` | gauge | `chain` | Rules in the last applied ruleset, by `chain` = `egress`\|`ingress`. |
 | `suho_sets` | gauge | — | Named nftables sets in the last applied ruleset. |
@@ -32,7 +33,9 @@ namespace, so `0.0.0.0` exposes it on every host IP.
 
 A failed reconcile increments `suho_reconciles_total{result="error"}` but leaves
 `suho_rules`/`suho_sets`/`suho_last_reconcile_success_timestamp_seconds` at their
-last-good values — the previous ruleset stays in force (atomic apply).
+last-good values — the previous ruleset stays in force (atomic apply). suho then
+retries with exponential backoff (1s, 2s, 4s, … capped at `SUHO_RESYNC_INTERVAL`),
+counted as `trigger="retry"`.
 
 ## Scraping
 
