@@ -691,6 +691,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
 
 [[package]]
+name = "ipnetwork"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcbf83ca16eff3ac4efe92119e4ed96bea05dd8e2961f2edd578836a96d82eb5"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1065,7 +1071,7 @@ checksum = "f694c4e212dab9deb6a5f9bf69701fd903b4b2c83ecde0e6fbf521b2d0484fde"
 dependencies = [
  "bindgen",
  "bitflags",
- "ipnetwork",
+ "ipnetwork 0.21.1",
  "libc",
  "log",
  "nix 0.31.4",
@@ -1313,7 +1319,7 @@ dependencies = [
  "clap",
  "etherparse",
  "futures-util",
- "ipnetwork",
+ "ipnetwork 0.22.0",
  "nix 0.32.0",
  "prometheus-client",
  "rustables",
