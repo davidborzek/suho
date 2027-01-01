@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, Result};
-use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use rustables::expr::{
     Bitwise, Cmp, CmpOp, ConnTrackState, Conntrack, ConntrackKey, HighLevelPayload,
     IPv4HeaderField, IPv6HeaderField, Immediate, Log, Lookup, Meta, MetaType, NetworkHeaderField,
@@ -72,20 +71,35 @@ impl Family {
     }
 }
 
-/// The `ipnetwork` value for a CIDR, tagged by family.
-fn ip_network(cidr: &Cidr) -> Result<IpNetwork> {
-    Ok(match cidr.addr {
-        IpAddr::V4(a) => IpNetwork::V4(Ipv4Network::new(a, cidr.prefix).context("invalid CIDR")?),
-        IpAddr::V6(a) => IpNetwork::V6(Ipv6Network::new(a, cidr.prefix).context("invalid CIDR")?),
-    })
+/// Big-endian netmask and network address of a CIDR (4 bytes for v4, 16 for
+/// v6). Fails on a prefix longer than the address.
+fn mask_and_network(cidr: &Cidr) -> Result<(Vec<u8>, Vec<u8>)> {
+    match cidr.addr {
+        IpAddr::V4(addr) => {
+            let mask = prefix_mask_u32(cidr.prefix)?;
+            Ok((
+                mask.to_be_bytes().to_vec(),
+                (u32::from(addr) & mask).to_be_bytes().to_vec(),
+            ))
+        }
+        IpAddr::V6(addr) => {
+            let mask = prefix_mask_u128(cidr.prefix)?;
+            Ok((
+                mask.to_be_bytes().to_vec(),
+                (u128::from(addr) & mask).to_be_bytes().to_vec(),
+            ))
+        }
+    }
 }
 
-/// Big-endian address bytes (4 for v4, 16 for v6).
-fn addr_bytes(ip: IpAddr) -> Vec<u8> {
-    match ip {
-        IpAddr::V4(a) => a.octets().to_vec(),
-        IpAddr::V6(a) => a.octets().to_vec(),
-    }
+fn prefix_mask_u32(prefix: u8) -> Result<u32> {
+    anyhow::ensure!(prefix <= 32, "invalid CIDR: IPv4 prefix {prefix} > 32");
+    Ok(u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0))
+}
+
+fn prefix_mask_u128(prefix: u8) -> Result<u128> {
+    anyhow::ensure!(prefix <= 128, "invalid CIDR: IPv6 prefix {prefix} > 128");
+    Ok(u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0))
 }
 /// suho's own table; nothing outside it is ever touched.
 const TABLE: &str = "suho";
@@ -369,14 +383,9 @@ fn apply_side(
             }
         }
         Side::Cidr { cidr, except } => {
-            let net = ip_network(cidr)?;
-            let mut rule = if source {
-                rule.snetwork(net).context("source network match")?
-            } else {
-                rule.dnetwork(net).context("destination network match")?
-            };
+            let mut rule = network_match(rule, cidr, source, CmpOp::Eq)?;
             for ex in except {
-                rule = network_neq(rule, ex, source)?;
+                rule = network_match(rule, ex, source, CmpOp::Neq)?;
             }
             rule
         }
@@ -399,18 +408,17 @@ fn lookup_set(mut rule: NftRule, set: &Set, family: Family, source: bool) -> Res
     Ok(rule)
 }
 
-/// `ip {s,d}addr != <cidr>`: exclude a sub-block (ipBlock.except). Mirrors
-/// rustables' network match but with a not-equal comparison on the same field.
-fn network_neq(mut rule: NftRule, cidr: &Cidr, source: bool) -> Result<NftRule> {
-    let net = ip_network(cidr)?;
+/// `ip {s,d}addr <cidr>` (`CmpOp::Eq`) or `!= <cidr>` (`CmpOp::Neq`, for
+/// ipBlock.except): inet family guard, masked address load, compare.
+fn network_match(mut rule: NftRule, cidr: &Cidr, source: bool, op: CmpOp) -> Result<NftRule> {
+    let (mask, network) = mask_and_network(cidr)?;
     let family = Family::of(&cidr.addr);
-    let mask = addr_bytes(net.mask());
     let zero = vec![0u8; mask.len()];
     rule.add_expr(Meta::new(MetaType::NfProto));
     rule.add_expr(Cmp::new(CmpOp::Eq, [family.nfproto()]));
     rule.add_expr(family.addr_payload(source).build());
-    rule.add_expr(Bitwise::new(mask, zero).context("except mask")?);
-    rule.add_expr(Cmp::new(CmpOp::Neq, addr_bytes(net.network())));
+    rule.add_expr(Bitwise::new(mask, zero).context("network mask")?);
+    rule.add_expr(Cmp::new(op, network));
     Ok(rule)
 }
 
@@ -462,12 +470,65 @@ mod tests {
     use rustables::set::SetBuilder;
     use rustables::{Chain, ProtocolFamily, Set, Table};
 
-    use super::{Family, Side, expand, jump, sides};
+    use super::{Family, Side, expand, jump, mask_and_network, sides};
     use crate::api::v1alpha1::Port;
     use crate::enforce::{Cidr, Enforcer, Match, Rule, Ruleset, Verdict};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    fn cidr(s: &str) -> Cidr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn mask_and_network_v4() {
+        assert_eq!(
+            mask_and_network(&cidr("10.1.2.3/8")).unwrap(),
+            (vec![255, 0, 0, 0], vec![10, 0, 0, 0])
+        );
+        assert_eq!(
+            mask_and_network(&cidr("192.168.1.77/32")).unwrap(),
+            (vec![255; 4], vec![192, 168, 1, 77])
+        );
+        assert_eq!(
+            mask_and_network(&cidr("1.2.3.4/0")).unwrap(),
+            (vec![0; 4], vec![0; 4])
+        );
+    }
+
+    #[test]
+    fn mask_and_network_v6() {
+        let (mask, network) = mask_and_network(&cidr("fd00:1:2::5/20")).unwrap();
+        let mut want_mask = vec![0u8; 16];
+        want_mask[..3].copy_from_slice(&[0xff, 0xff, 0xf0]);
+        assert_eq!(mask, want_mask);
+        let mut want_net = vec![0u8; 16];
+        want_net[..2].copy_from_slice(&[0xfd, 0x00]);
+        assert_eq!(network, want_net);
+        assert_eq!(
+            mask_and_network(&cidr("::/0")).unwrap(),
+            (vec![0; 16], vec![0; 16])
+        );
+        assert_eq!(
+            mask_and_network(&cidr("::1/128")).unwrap().0,
+            vec![0xff; 16]
+        );
+    }
+
+    #[test]
+    fn mask_and_network_rejects_oversized_prefix() {
+        let v4 = Cidr {
+            addr: ip("10.0.0.0"),
+            prefix: 33,
+        };
+        let v6 = Cidr {
+            addr: ip("fd00::"),
+            prefix: 129,
+        };
+        assert!(mask_and_network(&v4).is_err());
+        assert!(mask_and_network(&v6).is_err());
     }
 
     fn addrs(list: &[&str]) -> std::collections::BTreeSet<IpAddr> {

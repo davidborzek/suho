@@ -1313,7 +1313,6 @@ dependencies = [
  "clap",
  "etherparse",
  "futures-util",
- "ipnetwork",
  "nix 0.32.0",
  "prometheus-client",
  "rustables",
