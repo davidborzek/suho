@@ -12,6 +12,13 @@
       "description": "Major updates: open a PR for manual review, never automerge",
       "matchUpdateTypes": ["major"],
       "automerge": false
+    },
+    {
+      "description": "0.x minor bumps are breaking in Cargo semver: review them like majors",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "automerge": false
     }
   ],
   "lockFileMaintenance": {
